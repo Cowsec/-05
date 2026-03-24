@@ -1,0 +1,5 @@
+{
+  "name": "A股市场数据自动化获取工具",
+  "description": "自动化获取存量及增量更新龙虎榜、大宗交易和股东增减持信息，并存入本地数据库的系统。",
+  "requestFramePermissions": []
+}
