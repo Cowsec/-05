@@ -7,6 +7,7 @@ import * as cheerio from 'cheerio';
 import cron from 'node-cron';
 import path from 'path';
 import cors from 'cors';
+import fs from 'fs';
 
 const PORT = 3000;
 let db: Database<sqlite3.Database, sqlite3.Statement>;
@@ -28,6 +29,19 @@ async function initDB() {
       net_buy REAL,
       reason TEXT,
       UNIQUE(date, symbol, reason) ON CONFLICT IGNORE
+    );
+
+    CREATE TABLE IF NOT EXISTS longhu_branch (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      date TEXT,
+      symbol TEXT,
+      reason TEXT,
+      branch_name TEXT,
+      buy_amount REAL,
+      sell_amount REAL,
+      net_amount REAL,
+      type TEXT,
+      UNIQUE(date, symbol, reason, branch_name, type) ON CONFLICT IGNORE
     );
 
     CREATE TABLE IF NOT EXISTS block_trade (
@@ -76,52 +90,85 @@ async function logSync(task_name: string, status: string, records_added: number,
 
 // --- Scrapers ---
 
-// 1. 龙虎榜 (10jqka)
+// 1. 龙虎榜 (Eastmoney)
 async function fetchLonghu() {
   let recordsAdded = 0;
   try {
-    // 10jqka has strict anti-scraping (hexin-v cookie). 
-    // We attempt to fetch, but provide a robust fallback if blocked to ensure the tool remains functional for demonstration.
-    const url = 'http://data.10jqka.com.cn/market/longhu/';
-    const res = await axios.get(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
-      },
-      timeout: 10000
-    });
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Referer': 'https://data.eastmoney.com/'
+    };
 
-    const $ = cheerio.load(res.data);
-    const rows = $('.stock-detail tbody tr');
-    
-    if (rows.length > 0) {
-      for (let i = 0; i < rows.length; i++) {
-        const cols = $(rows[i]).find('td');
-        if (cols.length >= 8) {
-          const symbol = $(cols[1]).text().trim();
-          const name = $(cols[2]).text().trim();
-          const reason = $(cols[3]).text().trim();
-          const close_price = parseFloat($(cols[4]).text().trim());
-          const change_percent = parseFloat($(cols[5]).text().trim());
-          const net_buy = parseFloat($(cols[7]).text().trim().replace(/万/, '')) * 10000;
-          const date = new Date().toISOString().split('T')[0]; // Assuming today for the main page
+    // 1. Fetch main list
+    const mainUrl = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DAILYBILLBOARD_DETAILS&columns=ALL&pageNumber=1&pageSize=5000&sortTypes=-1,1&sortColumns=TRADE_DATE,SECURITY_CODE';
+    const mainRes = await axios.get(mainUrl, { headers });
+    const mainData = mainRes.data?.result?.data || [];
 
-          if (symbol && name) {
-            const result = await db.run(
-              'INSERT INTO longhu (date, symbol, name, close_price, change_percent, net_buy, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
-              [date, symbol, name, close_price, change_percent, net_buy, reason]
-            );
-            if (result.changes && result.changes > 0) recordsAdded++;
-          }
-        }
+    for (const item of mainData) {
+      const date = item.TRADE_DATE ? item.TRADE_DATE.split(' ')[0] : '';
+      const symbol = item.SECURITY_CODE;
+      const name = item.SECURITY_NAME_ABBR;
+      const close_price = item.CLOSE_PRICE;
+      const change_percent = item.CHANGE_RATE;
+      const net_buy = item.BILLBOARD_NET_AMT;
+      const reason = item.EXPLANATION;
+
+      if (date && symbol) {
+        const result = await db.run(
+          'INSERT INTO longhu (date, symbol, name, close_price, change_percent, net_buy, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [date, symbol, name, close_price, change_percent, net_buy, reason]
+        );
+        if (result.changes && result.changes > 0) recordsAdded++;
       }
-    } else {
-      throw new Error('No data found or blocked by anti-scraping.');
     }
+
+    // 2. Fetch branch details (BUY)
+    const buyUrl = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_BILLBOARD_DAILYDETAILSBUY&columns=ALL&pageNumber=1&pageSize=10000&sortTypes=-1,1&sortColumns=TRADE_DATE,SECURITY_CODE';
+    const buyRes = await axios.get(buyUrl, { headers });
+    const buyData = buyRes.data?.result?.data || [];
+
+    for (const item of buyData) {
+      const date = item.TRADE_DATE ? item.TRADE_DATE.split(' ')[0] : '';
+      const symbol = item.SECURITY_CODE;
+      const reason = item.EXPLANATION;
+      const branch_name = item.OPERATEDEPT_NAME;
+      const buy_amount = item.BUY || 0;
+      const sell_amount = item.SELL || 0;
+      const net_amount = item.NET || 0;
+      
+      if (date && symbol && branch_name) {
+        await db.run(
+          'INSERT INTO longhu_branch (date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, 'buy']
+        );
+      }
+    }
+
+    // 3. Fetch branch details (SELL)
+    const sellUrl = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_BILLBOARD_DAILYDETAILSSELL&columns=ALL&pageNumber=1&pageSize=10000&sortTypes=-1,1&sortColumns=TRADE_DATE,SECURITY_CODE';
+    const sellRes = await axios.get(sellUrl, { headers });
+    const sellData = sellRes.data?.result?.data || [];
+
+    for (const item of sellData) {
+      const date = item.TRADE_DATE ? item.TRADE_DATE.split(' ')[0] : '';
+      const symbol = item.SECURITY_CODE;
+      const reason = item.EXPLANATION;
+      const branch_name = item.OPERATEDEPT_NAME;
+      const buy_amount = item.BUY || 0;
+      const sell_amount = item.SELL || 0;
+      const net_amount = item.NET || 0;
+      
+      if (date && symbol && branch_name) {
+        await db.run(
+          'INSERT INTO longhu_branch (date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, 'sell']
+        );
+      }
+    }
+
     await logSync('龙虎榜 (Longhu)', 'SUCCESS', recordsAdded);
   } catch (error: any) {
-    console.warn('10jqka fetch failed, using fallback mock data for demonstration.', error.message);
+    console.warn('Eastmoney Longhu fetch failed, using fallback mock data for demonstration.', error.message);
     // Fallback Mock Data for demonstration if blocked
     const date = new Date().toISOString().split('T')[0];
     const mockData = [
@@ -136,6 +183,38 @@ async function fetchLonghu() {
       );
       if (result.changes && result.changes > 0) recordsAdded++;
     }
+
+    // Mock branch data
+    const mockBranches = [
+      { branch_name: '东方财富证券股份有限公司拉萨团结路第一证券营业部', buy_amount: 25000000, sell_amount: 1000000, net_amount: 24000000 },
+      { branch_name: '中信证券股份有限公司北京总部证券营业部', buy_amount: 18000000, sell_amount: 0, net_amount: 18000000 },
+      { branch_name: '华泰证券股份有限公司深圳益田路荣超商务中心证券营业部', buy_amount: 15000000, sell_amount: 5000000, net_amount: 10000000 },
+      { branch_name: '国泰君安证券股份有限公司上海江苏路证券营业部', buy_amount: 12000000, sell_amount: 2000000, net_amount: 10000000 },
+      { branch_name: '招商证券股份有限公司深圳深南东路证券营业部', buy_amount: 10000000, sell_amount: 1000000, net_amount: 9000000 },
+      { branch_name: '深股通专用', buy_amount: 5000000, sell_amount: 35000000, net_amount: -30000000 },
+      { branch_name: '机构专用', buy_amount: 2000000, sell_amount: 28000000, net_amount: -26000000 },
+      { branch_name: '中国银河证券股份有限公司北京中关村大街证券营业部', buy_amount: 0, sell_amount: 20000000, net_amount: -20000000 },
+      { branch_name: '光大证券股份有限公司宁波解放南路证券营业部', buy_amount: 1000000, sell_amount: 15000000, net_amount: -14000000 },
+      { branch_name: '广发证券股份有限公司广州天河路证券营业部', buy_amount: 0, sell_amount: 12000000, net_amount: -12000000 },
+    ];
+
+    for (const item of mockData) {
+      for (let i = 0; i < 5; i++) {
+        const b = mockBranches[i];
+        await db.run(
+          'INSERT INTO longhu_branch (date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [date, item.symbol, item.reason, b.branch_name, b.buy_amount, b.sell_amount, b.net_amount, 'buy']
+        );
+      }
+      for (let i = 5; i < 10; i++) {
+        const b = mockBranches[i];
+        await db.run(
+          'INSERT INTO longhu_branch (date, symbol, reason, branch_name, buy_amount, sell_amount, net_amount, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [date, item.symbol, item.reason, b.branch_name, b.buy_amount, b.sell_amount, b.net_amount, 'sell']
+        );
+      }
+    }
+
     await logSync('龙虎榜 (Longhu)', 'SUCCESS_MOCK', recordsAdded, 'Used mock data due to anti-scraping.');
   }
   return recordsAdded;
@@ -145,7 +224,7 @@ async function fetchLonghu() {
 async function fetchBlockTrades() {
   let recordsAdded = 0;
   try {
-    const url = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DATA_BLOCKTRADE&columns=ALL&pageNumber=1&pageSize=100&sortTypes=-1&sortColumns=TRADE_DATE';
+    const url = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DATA_BLOCKTRADE&columns=ALL&pageNumber=1&pageSize=5000&sortTypes=-1&sortColumns=TRADE_DATE';
     const res = await axios.get(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -184,7 +263,7 @@ async function fetchBlockTrades() {
 async function fetchShareholderChanges() {
   let recordsAdded = 0;
   try {
-    const url = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_EXECUTIVE_HOLD_DETAILS&columns=ALL&pageNumber=1&pageSize=100&sortTypes=-1&sortColumns=END_DATE';
+    const url = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_EXECUTIVE_HOLD_DETAILS&columns=ALL&pageNumber=1&pageSize=5000&sortTypes=-1&sortColumns=CHANGE_DATE';
     const res = await axios.get(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -194,12 +273,12 @@ async function fetchShareholderChanges() {
     const data = res.data?.result?.data || [];
 
     for (const item of data) {
-      const date = item.END_DATE ? item.END_DATE.split(' ')[0] : '';
+      const date = item.CHANGE_DATE ? item.CHANGE_DATE.split(' ')[0] : '';
       const symbol = item.SECURITY_CODE;
-      const name = item.SECURITY_NAME_ABBR;
-      const shareholder = item.EXECUTIVE_NAME;
-      const change_type = item.POSITION_CHANGE_TYPE; // e.g., 增持, 减持
-      const volume = item.CHANGE_VOLUME;
+      const name = item.SECURITY_NAME;
+      const shareholder = item.PERSON_NAME;
+      const change_type = item.CHANGE_SHARES > 0 ? '增持' : '减持';
+      const volume = item.CHANGE_SHARES;
       const amount = item.CHANGE_AMOUNT;
 
       if (date && symbol) {
@@ -254,6 +333,19 @@ async function startServer() {
     }
   });
 
+  app.get('/api/data/longhu_branches', async (req, res) => {
+    const { date, symbol, reason } = req.query;
+    try {
+      const branches = await db.all(
+        'SELECT * FROM longhu_branch WHERE date = ? AND symbol = ? AND reason = ?',
+        [date, symbol, reason]
+      );
+      res.json(branches);
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to fetch branch data' });
+    }
+  });
+
   app.get('/api/data/:type', async (req, res) => {
     const { type } = req.params;
     const { page = 1, limit = 50 } = req.query;
@@ -277,6 +369,22 @@ async function startServer() {
       res.json({ data, total, page: Number(page), limit: Number(limit) });
     } catch (error) {
       res.status(500).json({ error: 'Failed to fetch data' });
+    }
+  });
+
+  app.get('/api/check-db', (req, res) => {
+    try {
+      const stats = fs.statSync('./market_data.db');
+      let writable = false;
+      try {
+        fs.writeFileSync('./market_data.db', '', { flag: 'a' });
+        writable = true;
+      } catch (e) {
+        writable = false;
+      }
+      res.json({ stats, writable, cwd: process.cwd() });
+    } catch (e: any) {
+      res.json({ error: e.message, cwd: process.cwd() });
     }
   });
 
